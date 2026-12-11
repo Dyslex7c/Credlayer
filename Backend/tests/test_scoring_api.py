@@ -1,7 +1,15 @@
 """Unit tests for scoring schemas and logic."""
+
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+from fastapi import HTTPException
+
+from credlayer.api.envelope import error_envelope, ok, paginated
+from credlayer.api.v1.scores import WalletScorer, issue_attestation, score_wallet
 from credlayer.schemas.common import CamelModel, Pagination
-from credlayer.api.envelope import ok, paginated, error_envelope, Envelope
 
 
 class TestEnvelopeAndSchemas(unittest.TestCase):
@@ -80,6 +88,127 @@ class TestScoringLevels(unittest.TestCase):
 
         self.assertEqual(get_trust_level(600), "medium")
         self.assertEqual(get_risk_level("medium"), "low")
+
+
+class TestProductionScoringFlow(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_ml_url_fails_closed(self):
+        scorer = WalletScorer()
+        scorer.settings = SimpleNamespace(ml_service_url=None)
+
+        with self.assertRaises(HTTPException) as error:
+            await scorer.score_address("11111111111111111111111111111111")
+
+        self.assertEqual(error.exception.status_code, 503)
+
+    async def test_explicit_attestation_endpoint_returns_success_payload(self):
+        address = "11111111111111111111111111111111"
+        score = {
+            "address": address,
+            "trust_score": 731,
+            "trust_level": "medium",
+            "risk_level": "low",
+            "confidence": 0.8,
+            "fraud_probability": 0.2,
+            "network": "solana",
+            "explanation": "Model-derived score",
+        }
+        scorer = SimpleNamespace(
+            settings=SimpleNamespace(relayer_url="https://relayer.example"),
+            score_address=AsyncMock(return_value=score),
+        )
+
+        class MockClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def post(self, url, json):
+                assert url == "https://relayer.example/api/v1/attestations/issue"
+                assert json["targetWallet"] == address
+                response = httpx.Response(
+                    200,
+                    json={"success": True, "txHash": "0xabc123", "alreadyExists": False},
+                )
+                response.request = httpx.Request("POST", url)
+                return response
+
+        from unittest.mock import patch
+
+        with patch("credlayer.api.v1.scores.httpx.AsyncClient", MockClient):
+            response = await issue_attestation(address, scorer)
+
+        self.assertTrue(response["success"])
+        self.assertEqual(response["txHash"], "0xabc123")
+        scorer.score_address.assert_awaited_once_with(address)
+
+    async def test_score_read_has_no_side_effects(self):
+        address = "11111111111111111111111111111111"
+        score = {
+            "address": address,
+            "trust_score": 731,
+            "trust_level": "medium",
+            "risk_level": "low",
+            "confidence": 0.8,
+            "fraud_probability": 0.2,
+            "network": "solana",
+            "explanation": "Model-derived score",
+        }
+        scorer = SimpleNamespace(
+            settings=SimpleNamespace(relayer_url="https://relayer.example"),
+            score_address=AsyncMock(return_value=score),
+        )
+
+        response = await score_wallet(address, scorer)
+
+        self.assertEqual(response.data.trust_score, 731)
+        self.assertEqual(response.data.risk_level, "low")
+        scorer.score_address.assert_awaited_once_with(address)
+
+    async def test_attestation_failure_returns_specific_error(self):
+        address = "11111111111111111111111111111111"
+        score = {
+            "address": address,
+            "trust_score": 731,
+            "trust_level": "medium",
+            "risk_level": "low",
+            "confidence": 0.8,
+            "fraud_probability": 0.2,
+            "network": "solana",
+            "explanation": "Model-derived score",
+        }
+        scorer = SimpleNamespace(
+            settings=SimpleNamespace(relayer_url="https://relayer.example"),
+            score_address=AsyncMock(return_value=score),
+        )
+
+        class MockClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def post(self, url, json):
+                response = httpx.Response(503, json={"error": "Relayer unavailable"})
+                response.request = httpx.Request("POST", url)
+                return response
+
+        from unittest.mock import patch
+
+        with patch("credlayer.api.v1.scores.httpx.AsyncClient", MockClient):
+            with self.assertRaises(HTTPException) as error:
+                await issue_attestation(address, scorer)
+
+        self.assertEqual(error.exception.status_code, 503)
+        self.assertIn("Relayer unavailable", str(error.exception.detail))
 
 
 if __name__ == "__main__":
